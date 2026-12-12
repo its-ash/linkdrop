@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 
 import 'package:dio/dio.dart';
 
@@ -27,10 +28,19 @@ class InstagramExtractException implements Exception {
 
 /// One downloadable file inside a post (a carousel has several).
 class InstagramMedia {
-  const InstagramMedia({required this.url, required this.isVideo});
+  const InstagramMedia({
+    required this.url,
+    required this.isVideo,
+    this.thumbnailUrl,
+    this.title,
+    this.author,
+  });
 
   final String url;
   final bool isVideo;
+  final String? thumbnailUrl;
+  final String? title;
+  final String? author;
 
   String get extension => isVideo ? 'mp4' : 'jpg';
   String get mimeType => isVideo ? 'video/mp4' : 'image/jpeg';
@@ -78,16 +88,20 @@ class InstagramExtractor {
   /// Works out which post a shared link points at. Handles plain post links
   /// directly and follows redirects for instagr.am / ig.me short links and
   /// `instagram.com/share/reel/ID` links (which the Instagram app shares).
-  Future<InstagramPost> resolvePost(String url) async {
+  Future<InstagramPost> resolvePost(String url, {CancelToken? cancelToken}) async {
     final direct = parseInstagramPost(url);
     if (direct != null) return direct;
     if (isInstagramStory(url)) {
       throw InstagramExtractException("Instagram stories can't be downloaded (they need a login).");
     }
     for (final ua in [_curlUserAgent, instagramDesktopUserAgent]) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException.requestCancelled(requestOptions: RequestOptions(path: url), reason: 'canceled');
+      }
       try {
         final response = await _dio.getUri<String>(
           Uri.parse(url),
+          cancelToken: cancelToken,
           options: Options(
             followRedirects: true,
             maxRedirects: 8,
@@ -102,6 +116,7 @@ class InstagramExtractor {
             _postFromHtml(response.data ?? '');
         if (post != null) return post;
       } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel) rethrow;
         _log('share link ($ua): ${e.type.name}');
       }
     }
@@ -111,12 +126,20 @@ class InstagramExtractor {
   }
 
   /// Returns every media file of [post], best quality first per slot.
-  Future<List<InstagramMedia>> extractMedia(InstagramPost post) async {
+  Future<List<InstagramMedia>> extractMedia(
+    InstagramPost post, {
+    CancelToken? cancelToken,
+    InstagramBrowserFetch? browserFetch,
+  }) async {
+    final effectiveBrowser = browserFetch ?? this.browserFetch;
     final session = _Session();
     var sawLoginWall = false;
     var sawPrivate = false;
 
     Future<List<InstagramMedia>?> attempt(String name, Future<List<InstagramMedia>?> Function() run) async {
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException.requestCancelled(requestOptions: RequestOptions(path: post.canonicalUrl), reason: 'canceled');
+      }
       try {
         final media = await run();
         if (media != null && media.isNotEmpty) {
@@ -140,12 +163,12 @@ class InstagramExtractor {
     }
 
     final sources = <(String, Future<List<InstagramMedia>?> Function())>[
-      ('post page', () => _fromPostPage(post, session, instagramDesktopUserAgent)),
-      ('graphql media_id', () => _fromGraphqlMediaId(post, session)),
-      ('graphql shortcode', () => _fromGraphqlShortcode(post, session)),
-      ('embed page', () => _fromEmbed(post)),
-      ('post page (curl)', () => _fromPostPage(post, session, _curlUserAgent)),
-      if (browserFetch != null) ('webview', () => _fromBrowser(post)),
+      ('post page', () => _fromPostPage(post, session, instagramDesktopUserAgent, cancelToken)),
+      ('graphql media_id', () => _fromGraphqlMediaId(post, session, cancelToken)),
+      ('graphql shortcode', () => _fromGraphqlShortcode(post, session, cancelToken)),
+      ('embed page', () => _fromEmbed(post, cancelToken)),
+      ('post page (curl)', () => _fromPostPage(post, session, _curlUserAgent, cancelToken)),
+      if (effectiveBrowser != null) ('webview', () => _fromBrowser(post, effectiveBrowser)),
     ];
     for (final (name, run) in sources) {
       final media = await attempt(name, run);
@@ -168,9 +191,15 @@ class InstagramExtractor {
 
   // --- sources ---------------------------------------------------------------
 
-  Future<List<InstagramMedia>?> _fromPostPage(InstagramPost post, _Session session, String ua) async {
+  Future<List<InstagramMedia>?> _fromPostPage(
+    InstagramPost post,
+    _Session session,
+    String ua,
+    CancelToken? cancelToken,
+  ) async {
     final response = await _dio.getUri<String>(
       Uri.parse('https://www.instagram.com/p/${post.code}/'),
+      cancelToken: cancelToken,
       options: Options(
         followRedirects: true,
         validateStatus: (_) => true,
@@ -192,26 +221,40 @@ class InstagramExtractor {
     final html = response.data ?? '';
     session.readTokens(html);
     if (_isLoginRedirect(response.realUri)) throw _LoginWall();
-    final media = parseInstagramHtml(html, post.code);
+    final code = post.code;
+    final media = html.isEmpty ? const <InstagramMedia>[] : await Isolate.run(() => parseInstagramHtml(html, code));
     if (media.isEmpty && _looksPrivate(html)) throw _PrivatePost();
     return media;
   }
 
   /// yt-dlp's logged-out query: `PolarisLoggedOutDesktopWWWPostRootContentQuery`.
-  Future<List<InstagramMedia>?> _fromGraphqlMediaId(InstagramPost post, _Session session) async {
-    if (session.lsd == null) await _fromPostPage(post, session, instagramDesktopUserAgent).catchError((_) => null);
+  Future<List<InstagramMedia>?> _fromGraphqlMediaId(
+    InstagramPost post,
+    _Session session,
+    CancelToken? cancelToken,
+  ) async {
+    if (session.lsd == null) {
+      await _fromPostPage(post, session, instagramDesktopUserAgent, cancelToken).catchError((_) => null);
+    }
     final data = await _graphql(
       session,
       post,
       friendlyName: 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
       docId: '27130156389949648',
       variables: {'media_id': shortcodeToMediaId(post.code)},
+      cancelToken: cancelToken,
     );
-    return data == null ? null : mediaFromAnyJson(data, post.code);
+    if (data == null) return null;
+    final code = post.code;
+    return Isolate.run(() => mediaFromAnyJson(data, code));
   }
 
   /// cobalt's query: `PolarisPostActionLoadPostQueryQuery`.
-  Future<List<InstagramMedia>?> _fromGraphqlShortcode(InstagramPost post, _Session session) async {
+  Future<List<InstagramMedia>?> _fromGraphqlShortcode(
+    InstagramPost post,
+    _Session session,
+    CancelToken? cancelToken,
+  ) async {
     final data = await _graphql(
       session,
       post,
@@ -224,8 +267,11 @@ class InstagramExtractor {
         'hoisted_reply_id': null,
       },
       path: 'graphql/query',
+      cancelToken: cancelToken,
     );
-    return data == null ? null : mediaFromAnyJson(data, post.code);
+    if (data == null) return null;
+    final code = post.code;
+    return Isolate.run(() => mediaFromAnyJson(data, code));
   }
 
   Future<Object?> _graphql(
@@ -235,10 +281,12 @@ class InstagramExtractor {
     required String docId,
     required Map<String, Object?> variables,
     String path = 'api/graphql',
+    CancelToken? cancelToken,
   }) async {
     final lsd = session.lsd ?? _randomToken(11);
     final response = await _dio.postUri<String>(
       Uri.parse('https://www.instagram.com/$path'),
+      cancelToken: cancelToken,
       data: {
         'av': '0',
         '__d': 'www',
@@ -289,9 +337,10 @@ class InstagramExtractor {
     return json;
   }
 
-  Future<List<InstagramMedia>?> _fromEmbed(InstagramPost post) async {
+  Future<List<InstagramMedia>?> _fromEmbed(InstagramPost post, CancelToken? cancelToken) async {
     final response = await _dio.getUri<String>(
       Uri.parse('https://www.instagram.com/p/${post.code}/embed/captioned/'),
+      cancelToken: cancelToken,
       options: Options(
         validateStatus: (_) => true,
         responseType: ResponseType.plain,
@@ -306,13 +355,16 @@ class InstagramExtractor {
         },
       ),
     );
-    return parseInstagramHtml(response.data ?? '', post.code);
+    final html = response.data ?? '';
+    final code = post.code;
+    return html.isEmpty ? const [] : Isolate.run(() => parseInstagramHtml(html, code));
   }
 
-  Future<List<InstagramMedia>?> _fromBrowser(InstagramPost post) async {
-    final html = await browserFetch!(Uri.parse(post.canonicalUrl), instagramDesktopUserAgent);
+  Future<List<InstagramMedia>?> _fromBrowser(InstagramPost post, InstagramBrowserFetch fetch) async {
+    final html = await fetch(Uri.parse(post.canonicalUrl), instagramDesktopUserAgent);
     if (html == null || html.isEmpty) return null;
-    final media = parseInstagramHtml(html, post.code);
+    final code = post.code;
+    final media = await Isolate.run(() => parseInstagramHtml(html, code));
     if (media.isNotEmpty) return media;
     // The fetcher may append the playing <video> src as a marker line.
     final src = RegExp(r'<!--linkdrop-video:(https?://[^\s>]+)-->').firstMatch(html)?.group(1);
@@ -545,8 +597,23 @@ List<InstagramMedia> mediaFromAnyJson(Object? json, String shortcode) {
 
 /// Media of one post node, in either API shape.
 List<InstagramMedia> mediaFromNode(Map<String, Object?> node) {
+  final thumb = _bestImage(node['image_versions2'])?.url ??
+      (node['display_url'] is String ? node['display_url'] as String : null);
+  final author = _extractAuthor(node);
+  final title = _extractCaption(node);
+
+  InstagramMedia decorate(InstagramMedia m) => InstagramMedia(
+        url: m.url,
+        isVideo: m.isVideo,
+        thumbnailUrl: m.thumbnailUrl ?? thumb,
+        title: m.title ?? title,
+        author: m.author ?? author,
+      );
+
   final carousel = _fromCarousel(node['carousel_media']);
-  if (carousel != null && carousel.isNotEmpty) return carousel;
+  if (carousel != null && carousel.isNotEmpty) {
+    return carousel.map(decorate).toList();
+  }
 
   final sidecar = node['edge_sidecar_to_children'];
   if (sidecar is Map && sidecar['edges'] is List) {
@@ -555,19 +622,50 @@ List<InstagramMedia> mediaFromNode(Map<String, Object?> node) {
       final child = edge is Map ? edge['node'] : null;
       if (child is Map) items.addAll(mediaFromNode(child.cast<String, Object?>()));
     }
-    if (items.isNotEmpty) return items;
+    if (items.isNotEmpty) return items.map(decorate).toList();
   }
 
   final video = _bestVideo(node['video_versions']);
-  if (video != null) return video;
+  if (video != null) return video.map(decorate).toList();
   final videoUrl = node['video_url'];
-  if (videoUrl is String && videoUrl.startsWith('http')) return [InstagramMedia(url: videoUrl, isVideo: true)];
+  if (videoUrl is String && videoUrl.startsWith('http')) {
+    return [decorate(InstagramMedia(url: videoUrl, isVideo: true))];
+  }
 
   final image = _bestImage(node['image_versions2']);
-  if (image != null) return [image];
+  if (image != null) return [decorate(image)];
   final displayUrl = node['display_url'];
-  if (displayUrl is String && displayUrl.startsWith('http')) return [InstagramMedia(url: displayUrl, isVideo: false)];
+  if (displayUrl is String && displayUrl.startsWith('http')) {
+    return [decorate(InstagramMedia(url: displayUrl, isVideo: false))];
+  }
   return const [];
+}
+
+String? _extractAuthor(Map<String, Object?> node) {
+  final user = node['user'] ?? node['owner'];
+  if (user is Map) {
+    final name = user['username']?.toString();
+    if (name != null && name.isNotEmpty) return '@$name';
+  }
+  return null;
+}
+
+String? _extractCaption(Map<String, Object?> node) {
+  final cap = node['caption'];
+  if (cap is Map && cap['text'] is String) {
+    final t = (cap['text'] as String).trim();
+    if (t.isNotEmpty) return t.split('\n').first.trim();
+  }
+  final edges = (node['edge_media_to_caption'] as Map?)?['edges'];
+  if (edges is List && edges.isNotEmpty) {
+    final first = edges.first;
+    if (first is Map) {
+      final nodeMap = first['node'];
+      final text = nodeMap is Map ? nodeMap['text'] : null;
+      if (text is String && text.trim().isNotEmpty) return text.trim().split('\n').first.trim();
+    }
+  }
+  return null;
 }
 
 List<InstagramMedia>? _fromCarousel(Object? carousel) {

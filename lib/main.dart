@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:theme/theme.dart';
@@ -8,19 +11,22 @@ import 'services/share_intent_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await DownloadManager.instance.init();
-  await ShareIntentService.instance.init();
-  await _requestStoragePermission();
+  await Future.wait([
+    DownloadManager.instance.init(),
+    ShareIntentService.instance.init(),
+  ]);
   runApp(const LinkDropApp());
+  unawaited(_requestOptionalPermissions());
 }
 
-Future<void> _requestStoragePermission() async {
-  if (await Permission.storage.isDenied) {
-    await Permission.storage.request();
-  }
-  if (await Permission.photos.isDenied) {
-    await Permission.photos.request();
-  }
+Future<void> _requestOptionalPermissions() async {
+  if (!Platform.isAndroid) return;
+  try {
+    // Active-download progress notification on Android 13+; safe if declined.
+    if (await Permission.notification.isDenied) {
+      await Permission.notification.request();
+    }
+  } catch (_) {}
 }
 
 class LinkDropApp extends StatelessWidget {

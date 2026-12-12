@@ -10,7 +10,7 @@ final RegExp _trailingJunk = RegExp('[)\\]}>.,;:!?…”’"\']+\$');
 
 /// Extracts the first http(s) URL from arbitrary shared text, stripping
 /// trailing punctuation that belongs to the sentence, not the link.
-/// When several links are present an Instagram one wins.
+/// When several links are present, a recognised media-platform link wins.
 String? extractUrl(String sharedText) {
   final matches = _urlPattern
       .allMatches(sharedText.trim())
@@ -18,7 +18,39 @@ String? extractUrl(String sharedText) {
       .where((u) => Uri.tryParse(u)?.host.isNotEmpty ?? false)
       .toList();
   if (matches.isEmpty) return null;
-  return matches.firstWhere(isInstagramUrl, orElse: () => matches.first);
+  return matches.firstWhere(
+    isKnownPlatformUrl,
+    orElse: () => matches.first,
+  );
+}
+
+const _knownPlatformHosts = {
+  'instagram.com',
+  'instagr.am',
+  'ig.me',
+  'youtube.com',
+  'youtu.be',
+  'facebook.com',
+  'fb.watch',
+  'fb.com',
+  'tiktok.com',
+  'x.com',
+  'twitter.com',
+  'reddit.com',
+  'redd.it',
+  'pinterest.com',
+  'pin.it',
+  'vimeo.com',
+  'threads.net',
+  'threads.com',
+  'dailymotion.com',
+  'dai.ly',
+  'streamable.com',
+};
+
+bool isKnownPlatformUrl(String url) {
+  final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  return _knownPlatformHosts.any((h) => host == h || host.endsWith('.$h'));
 }
 
 const _instagramHosts = {'instagram.com', 'instagr.am', 'ig.me'};

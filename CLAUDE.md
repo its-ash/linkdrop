@@ -1,28 +1,30 @@
 # LinkDrop
 
-Flutter Android app: share-to-download manager. Receives a URL via the Android Share Sheet, resolves the downloadable resource, downloads it, and shows it in a local library.
+Flutter Android app: multi-platform, multi-threaded link and media download manager. Receives URLs via Android Share Sheet, clipboard detection, or manual paste, inspects selectable formats/qualities, downloads over parallel connections (with pause/resume, HLS streaming, and lossless native audio+video muxing), and publishes completed files into `Downloads/LinkDrop` via Android MediaStore.
 
 ## Stack
-- Flutter (Dart), Android only.
-- UI/theming: `theme` package at `/Users/ashvinijangid/Desktop/android/theme` (path dependency, v2) — use its `Ui*` components (`UiApp`, `UiCard`, `UiButton`, `UiSheet`, `UiDialog`, `context.showToast`, ...) instead of raw Material widgets wherever one exists. Colors from `context.colors` / `context.colors.tone(UiStatus.x)`, text styles from `context.text`. See `theme/COMPONENTS.md`.
-- `receive_sharing_intent` for the Share Sheet, `dio` for HTTP resolution/download, `sqflite` for the local library index, `open_filex` to open downloaded files, `permission_handler` for storage permission.
+- Flutter (Dart), Android only (`compileSdk = 37`).
+- UI/theming: `theme` package at `/Users/ashvinijangid/Desktop/android/theme` (`UiApp`, `UiScaffold.slivers`, `Ui*` widgets, `context.colors`, `context.text`). See `theme/COMPONENTS.md`.
+- `dio` (tuned shared pool), `youtube_explode_dart` (multi-client YouTube extraction), `receive_sharing_intent`, `sqflite` (schema v2 with serialized write queue), `shared_preferences`, `open_filex`, `permission_handler`.
+- Native Kotlin bridges (`android/app/src/main/kotlin/com/itsash/linkdrop/`):
+  - `MediaMuxerBridge.kt` — zero-bloat lossless MP4/WebM video+audio remuxing (`android.media.MediaMuxer`).
+  - `MediaSniffer.kt` — serialized, leak-free offscreen `WebView` intercepting sub-resource `.m3u8`/`.mp4`/`.webm`/audio URLs with live cookies & `Referer` headers.
+  - `StorageBridge.kt` — Android 10+ `MediaStore.Downloads` publishing (`Downloads/LinkDrop`), native `ACTION_VIEW` open, `ACTION_SEND` share, storage stats, Wi-Fi check.
+  - `DownloadForegroundService.kt` — silent ongoing progress notification for active downloads.
 
 ## Structure
-- `lib/models` — `DownloadItem` + status enum.
-- `lib/services` — `ShareIntentService` (share sheet), `LinkResolver` (probes a URL for filename/mime/size), `DownloadManager` (orchestrates + persists downloads), `DatabaseService` (sqflite), `ParallelDownloader` (multi-connection Range download with per-chunk retry/resume; single-connection fallback), `InstagramExtractor` (pure Dart) + `instagram_webview.dart` (last-resort hidden WebView fetch).
-- `lib/screens/library_screen.dart` — main/only screen: download list + share-confirm flow.
-- `lib/widgets` — `DownloadTile`, `ShareConfirmSheet`.
-- `tool/ig_check.dart` — desktop CLI to test Instagram extraction + download.
+- `lib/models/download_item.dart` — `DownloadItem` + `DownloadStatus` (`queued`, `resolving`, `downloading`, `merging`, `paused`, `completed`, `failed`, `canceled`).
+- `lib/services/extractors/` — `MediaExtractorRegistry`, `YouTubeExtractor`, `FacebookExtractor`, `TikTokExtractor`, `TwitterExtractor`, `RedditExtractor`, `PinterestExtractor`, `VimeoExtractor`, `ThreadsExtractor`, `DailymotionExtractor`, `StreamableExtractor`, `GenericWebExtractor`, `hls_parser.dart`.
+- `lib/services/` — `DownloadManager` (concurrency queue, per-item `ValueNotifier` telemetry, MediaStore publish, foreground service), `ParallelDownloader` (buffered writes, `.meta.json` crash-safe pause/resume, YouTube `&range=` full-speed support), `HlsDownloader` (multi-threaded bounded-memory `.m3u8` downloader), `InstagramExtractor` (Isolate-offloaded multi-source extractor), `LinkResolver`, `DatabaseService`, `AppSettings`, `AndroidBridge`, `ShareIntentService`.
+- `lib/screens/` — `LibraryScreen` (sliver list, search, category filters, clipboard banner, FAB), `SettingsScreen` (engine controls + `UiAppearanceSection` + `UiUpdateSection` + `UiDeveloperSection`).
+- `lib/widgets/` — `DownloadTile`, `LinkInspectSheet` (preview + quality/carousel picker), `DownloadDetailSheet`.
+- `tool/` — `extract_check.dart` (universal CLI check), `ig_check.dart` (Instagram CLI check).
 
-## Instagram
-- `InstagramExtractor.resolvePost` follows share/short links (curl UA first: browser UAs get HTML instead of a redirect). `extractMedia` tries, in order: post page with a **desktop** Chrome UA (JSON at `xig_polaris_media.if_not_gated_logged_out`; a mobile UA gets no data), logged-out GraphQL by media id (`PolarisLoggedOutDesktopWWWPostRootContentQuery`) and by shortcode (`PolarisPostActionLoadPostQueryQuery`), the embed page, the post page with a curl UA, then the WebView. `mediaFromAnyJson` handles both the new (`video_versions`/`carousel_media`) and old (`video_url`/`edge_sidecar_to_children`) shapes. If Instagram changes again, update the doc_ids from yt-dlp's / cobalt's Instagram extractors.
-- Debug from the Mac: `dart run tool/ig_check.dart [--download <dir>] '<url>'` prints which source worked. Instagram rate-limits GraphQL per IP (401 "Please wait") after many probes.
-- Carousels become one library item per slide (`?img_index=N` link, `instagram_<code>_<N>.<ext>`). Files download to `<name>.part` and are renamed on completion.
-- Tests: `flutter test` (`test/instagram_test.dart` parsers, `test/parallel_downloader_test.dart` against a local server).
-
-## Conventions
-- compileSdk is pinned to 37 in `android/app/build.gradle.kts` (required by `receive_sharing_intent`; keep in sync if the plugin bumps it further).
-- Downloads are saved to `/storage/emulated/0/Download/LinkDrop` with a documents-dir fallback.
+## Commands
+- `flutter test` — runs extractor, HLS, pause/resume, model, Instagram, parallel downloader, and share tests.
+- `flutter analyze` — static analysis (must report zero issues).
+- `dart run tool/extract_check.dart [--download <dir>] '<url>'` — live desktop extraction & download check.
+- `make run` / `make build` — run or build release APK.
 
 ## Release (Ash Store)
 - Published through the Ash Store kit: `store.json` (id `linkdrop`), `store.mk`, `index.html` + `CNAME` (`linkdrop.itsash.in`). See `../ash-store/store-kit/STORE.md`.

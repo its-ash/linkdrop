@@ -9,12 +9,16 @@ class ResolvedLink {
     required this.fileName,
     required this.mimeType,
     required this.totalBytes,
+    this.isHtml = false,
+    this.acceptsRanges = false,
   });
 
   final String url;
   final String fileName;
   final String? mimeType;
   final int totalBytes;
+  final bool isHtml;
+  final bool acceptsRanges;
 }
 
 class LinkResolveException implements Exception {
@@ -25,20 +29,16 @@ class LinkResolveException implements Exception {
   String toString() => message;
 }
 
-
 class LinkResolver {
   LinkResolver(this._dio);
 
   final Dio _dio;
 
-  /// Probes a URL via HEAD (falling back to a ranged GET) to confirm it is
-  /// reachable and resolve its final redirected location, file name, mime
-  /// type, and content length before a real download starts.
-  Future<ResolvedLink> resolve(String url) async {
+  /// Probes a URL via HEAD (falling back to a byte-ranged GET) and returns
+  /// metadata including whether it is an HTML page vs direct downloadable file.
+  Future<ResolvedLink> probe(String url, {CancelToken? cancelToken}) async {
     final uri = Uri.tryParse(url);
-    if (uri == null ||
-        !uri.isAbsolute ||
-        !(uri.scheme == 'http' || uri.scheme == 'https')) {
+    if (uri == null || !uri.isAbsolute || !(uri.scheme == 'http' || uri.scheme == 'https')) {
       throw LinkResolveException('Not a valid downloadable link.');
     }
 
@@ -46,21 +46,39 @@ class LinkResolver {
     try {
       response = await _dio.headUri<void>(
         uri,
-        options: Options(followRedirects: true, validateStatus: (_) => true),
+        cancelToken: cancelToken,
+        options: Options(
+          followRedirects: true,
+          maxRedirects: 10,
+          validateStatus: (_) => true,
+          headers: const {
+            'User-Agent':
+                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+                '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+        ),
       );
     } on DioException catch (e) {
-      throw LinkResolveException(_describeDioError(e));
+      if (e.type == DioExceptionType.cancel) rethrow;
+      // Some hosts drop HEAD connections; try ranged GET before failing.
+      response = null;
     }
 
-    if (response.statusCode == null || response.statusCode! >= 400) {
-      // Some servers reject HEAD; retry with a byte-ranged GET.
+    if (response == null || response.statusCode == null || response.statusCode! >= 400) {
       try {
         final ranged = await _dio.getUri<ResponseBody>(
           uri,
+          cancelToken: cancelToken,
           options: Options(
             followRedirects: true,
+            maxRedirects: 10,
             validateStatus: (_) => true,
-            headers: {'Range': 'bytes=0-0'},
+            headers: const {
+              'Range': 'bytes=0-0',
+              'User-Agent':
+                  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            },
             responseType: ResponseType.stream,
           ),
         );
@@ -69,6 +87,7 @@ class LinkResolver {
         } catch (_) {}
         response = ranged;
       } on DioException catch (e) {
+        if (e.type == DioExceptionType.cancel) rethrow;
         throw LinkResolveException(_describeDioError(e));
       }
     }
@@ -81,38 +100,38 @@ class LinkResolver {
 
     final headers = response.headers;
     final finalUri = response.realUri;
-    final contentType = headers
-        .value(Headers.contentTypeHeader)
-        ?.split(';')
-        .first
-        .trim();
+    final contentType = headers.value(Headers.contentTypeHeader)?.split(';').first.trim().toLowerCase();
     final contentLength = response.statusCode == 206
         ? _totalFromContentRange(headers.value('content-range')) ?? 0
         : int.tryParse(headers.value(Headers.contentLengthHeader) ?? '') ?? 0;
 
-    final contentDisposition = headers.value('content-disposition');
-    final isAttachment =
-        contentDisposition?.toLowerCase().contains('attachment') ?? false;
-    if (!isAttachment && (contentType == 'text/html' || contentType == 'application/xhtml+xml')) {
-      throw LinkResolveException(
-        "This link points to a web page, not a downloadable file. LinkDrop can't pull "
-        'videos out of sites like YouTube or Twitter/X — only Instagram posts/reels '
-        'and direct file links.',
-      );
-    }
+    final acceptRanges = headers.value('accept-ranges')?.toLowerCase() ?? '';
+    final supportsRange = response.statusCode == 206 || acceptRanges.contains('bytes');
 
-    final fileName = _resolveFileName(
-      contentDisposition,
-      finalUri,
-      contentType,
-    );
+    final contentDisposition = headers.value('content-disposition');
+    final isAttachment = contentDisposition?.toLowerCase().contains('attachment') ?? false;
+    final isHtml = !isAttachment &&
+        (contentType == 'text/html' || contentType == 'application/xhtml+xml');
+
+    final fileName = _resolveFileName(contentDisposition, finalUri, contentType);
 
     return ResolvedLink(
       url: finalUri.toString(),
       fileName: fileName,
       mimeType: contentType,
       totalBytes: contentLength,
+      isHtml: isHtml,
+      acceptsRanges: supportsRange,
     );
+  }
+
+  /// Resolves a direct downloadable file URL; throws if the target is an HTML page.
+  Future<ResolvedLink> resolve(String url, {CancelToken? cancelToken}) async {
+    final probed = await probe(url, cancelToken: cancelToken);
+    if (probed.isHtml) {
+      throw LinkResolveException('This link points to a web page rather than a direct file.');
+    }
+    return probed;
   }
 
   String _describeDioError(DioException e) {
@@ -140,20 +159,13 @@ class LinkResolver {
     return name;
   }
 
-  String _resolveFileName(
-    String? contentDisposition,
-    Uri finalUri,
-    String? contentType,
-  ) {
+  String _resolveFileName(String? contentDisposition, Uri finalUri, String? contentType) {
     if (contentDisposition != null) {
       final starMatch = RegExp(
         '''filename\\*=(?:UTF-8'')?"?([^;"]+)"?''',
         caseSensitive: false,
       ).firstMatch(contentDisposition);
-      final plainMatch = RegExp(
-        'filename="?([^;"]+)"?',
-        caseSensitive: false,
-      ).firstMatch(contentDisposition);
+      final plainMatch = RegExp('filename="?([^;"]+)"?', caseSensitive: false).firstMatch(contentDisposition);
       final raw = starMatch?.group(1) ?? plainMatch?.group(1);
       if (raw != null && raw.trim().isNotEmpty) {
         final trimmed = raw.trim();
@@ -181,29 +193,26 @@ class LinkResolver {
   }
 
   String _extensionForMime(String? mimeType) {
-    switch (mimeType) {
-      case 'image/jpeg':
-        return 'jpg';
-      case 'image/png':
-        return 'png';
-      case 'image/gif':
-        return 'gif';
-      case 'image/webp':
-        return 'webp';
-      case 'video/mp4':
-        return 'mp4';
-      case 'audio/mpeg':
-        return 'mp3';
-      case 'application/pdf':
-        return 'pdf';
-      case 'application/zip':
-        return 'zip';
-      case 'text/plain':
-        return 'txt';
-      case 'application/json':
-        return 'json';
-      default:
-        return '';
-    }
+    return switch (mimeType) {
+      'image/jpeg' => 'jpg',
+      'image/png' => 'png',
+      'image/gif' => 'gif',
+      'image/webp' => 'webp',
+      'video/mp4' => 'mp4',
+      'video/webm' => 'webm',
+      'video/quicktime' => 'mov',
+      'video/x-matroska' => 'mkv',
+      'audio/mpeg' => 'mp3',
+      'audio/mp4' || 'audio/x-m4a' => 'm4a',
+      'audio/ogg' => 'ogg',
+      'audio/wav' => 'wav',
+      'audio/flac' => 'flac',
+      'application/pdf' => 'pdf',
+      'application/zip' => 'zip',
+      'application/vnd.android.package-archive' => 'apk',
+      'text/plain' => 'txt',
+      'application/json' => 'json',
+      _ => '',
+    };
   }
 }
