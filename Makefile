@@ -6,7 +6,7 @@ run:
 	flutter run
 
 build:
-	flutter build apk --release
+	flutter build apk --release --target-platform android-arm64
 
 clean:
 	flutter clean

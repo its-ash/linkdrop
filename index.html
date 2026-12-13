@@ -272,36 +272,59 @@
   const api = (path) => fetch(`https://api.github.com/${path}`, { headers: { Accept: "application/vnd.github+json" } })
     .then((r) => (r.ok ? r.json() : null)).catch(() => null);
   const size = (b) => (b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
-
-  const rel = await api(`repos/${m.repo}/releases/latest`);
-  if (rel) {
-    const apk = (rel.assets || []).find((a) => a.name === `${m.id}.apk`) || (rel.assets || []).find((a) => a.name.endsWith(".apk"));
-    if (apk) {
-      $("download").href = apk.browser_download_url;
-      $("stat-size").textContent = size(apk.size); $("stat-size-li").hidden = false;
+  const renderRelease = (tag, publishedAt, notesRaw, apkUrl, apkSize) => {
+    if (apkUrl) $("download").href = apkUrl;
+    if (apkSize) { $("stat-size").textContent = size(apkSize); $("stat-size-li").hidden = false; }
+    if (tag) $("stat-version").textContent = tag.replace(/^v/, "");
+    if (publishedAt) {
+      $("updated-date").textContent = new Date(publishedAt).toLocaleDateString(undefined, { dateStyle: "medium" });
+      $("updated").hidden = false;
     }
-    $("stat-version").textContent = rel.tag_name.replace(/^v/, "");
-    $("updated-date").textContent = new Date(rel.published_at).toLocaleDateString(undefined, { dateStyle: "medium" });
-    $("updated").hidden = false;
-    const notes = (rel.body || "")
+    const notes = (notesRaw || "")
       .replace(/<!--[\s\S]*?-->/g, "")
       .split("\n")
       .filter((l) => l.trim() && !/^\*\*Full Changelog\*\*/.test(l))
       .map((l) => l.replace(/^#+\s*/, "").replace(/^\s*[*-]\s+/, "• ").replace(/\*\*/g, "").replace(/ by @\S+ in https:\/\/\S+/, ""))
       .join("\n").trim();
-    $("whatsnew").textContent = notes || `${m.name} ${rel.tag_name}`;
+    $("whatsnew").textContent = notes || `${m.name} ${tag || ""}`.trim();
     $("news").hidden = false;
+  };
+
+  // Prefer the static catalog on store.itsash.in (zero GitHub API rate limit).
+  const catalog = await fetch(m.catalog ? "catalog.json" : "https://store.itsash.in/catalog.json", { cache: "no-cache" })
+    .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const catalogApps = Array.isArray(catalog?.apps) ? catalog.apps : null;
+  const selfEntry = catalogApps?.find((a) => a.manifest?.id === m.id);
+
+  if (selfEntry?.release) {
+    const r = selfEntry.release;
+    renderRelease(r.tag, r.publishedAt, r.notes, r.apkUrl, r.apkSize);
+  } else {
+    const rel = await api(`repos/${m.repo}/releases/latest`);
+    if (rel) {
+      const apk = (rel.assets || []).find((a) => a.name === `${m.id}.apk`) || (rel.assets || []).find((a) => a.name.endsWith(".apk"));
+      renderRelease(rel.tag_name, rel.published_at, rel.body, apk?.browser_download_url, apk?.size);
+    }
   }
 
-  const owner = m.repo.split("/")[0];
-  const found = await api(`search/repositories?q=topic:ash-store+user:${owner}&per_page=100`);
-  const apps = (await Promise.all((found?.items || []).map(async (r) => {
-    try {
-      const s = await (await fetch(`https://raw.githubusercontent.com/${r.full_name}/${r.default_branch}/store.json`)).json();
-      if (s.listed === false || s.id === m.id) return null;
-      return { ...s, branch: r.default_branch };
-    } catch { return null; }
-  }))).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  let apps = [];
+  if (catalogApps) {
+    const owner = m.repo.split("/")[0];
+    apps = catalogApps
+      .filter((a) => a.manifest?.listed !== false && a.manifest?.id !== m.id)
+      .map((a) => ({ ...a.manifest, repo: `${owner}/${a.repo}`, branch: a.branch || "main" }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } else {
+    const owner = m.repo.split("/")[0];
+    const found = await api(`search/repositories?q=topic:ash-store+user:${owner}&per_page=100`);
+    apps = (await Promise.all((found?.items || []).map(async (r) => {
+      try {
+        const s = await (await fetch(`https://raw.githubusercontent.com/${r.full_name}/${r.default_branch}/store.json`)).json();
+        if (s.listed === false || s.id === m.id) return null;
+        return { ...s, branch: r.default_branch };
+      } catch { return null; }
+    }))).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  }
 
   const card = (a) => {
     const el = document.createElement("a");
