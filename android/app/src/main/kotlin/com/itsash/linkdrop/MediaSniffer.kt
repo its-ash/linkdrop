@@ -399,6 +399,7 @@ class MediaSniffer(private val appContext: Context) {
     var html = document.documentElement ? document.documentElement.outerHTML : '';
     if (html.length > 2500000) html = html.substring(0, 2500000);
     var hasJson = html.indexOf('"video_versions"') !== -1 ||
+      html.indexOf('"reels_media"') !== -1 ||
       html.indexOf('"browser_native_hd_url"') !== -1 ||
       html.indexOf('"playable_url"') !== -1 ||
       html.indexOf('__UNIVERSAL_DATA_FOR_REHYDRATION__') !== -1;

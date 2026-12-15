@@ -115,69 +115,125 @@ class MediaExtractorRegistry {
     CancelToken? cancelToken,
     MediaSniffCallback? sniff,
   }) async {
-    try {
-      final post = await _instagram.resolvePost(url, cancelToken: cancelToken);
-      final all = await _instagram.extractMedia(
-        post,
-        cancelToken: cancelToken,
-        browserFetch: sniff == null
-            ? null
-            : (uri, ua) async {
-                final res = await sniff(uri, ua, cancelToken: cancelToken);
-                if (res == null || res.cancelled) return null;
-                var html = res.html;
-                for (final m in res.media) {
-                  if (m.kind == 'video') {
-                    html += '<!--linkdrop-video:${m.url}-->';
-                    break;
-                  }
-                }
-                return html;
-              },
-      );
-      final slide = instagramSlideIndex(url);
-      final selected = slide != null && slide <= all.length && all.length > 1 ? [all[slide - 1]] : all;
-
-      const igHeaders = {
-        'User-Agent': instagramDesktopUserAgent,
-        'Referer': 'https://www.instagram.com/',
+    InstagramBrowserFetch? browserFetch;
+    if (sniff != null) {
+      browserFetch = (uri, ua) async {
+        final res = await sniff(uri, ua, cancelToken: cancelToken);
+        if (res == null || res.cancelled) return null;
+        var html = res.html;
+        for (final m in res.media) {
+          if (m.kind == 'video') {
+            html += '<!--linkdrop-video:${m.url}-->';
+            break;
+          }
+        }
+        return html;
       };
+    }
 
-      final items = <MediaItem>[];
-      for (var i = 0; i < selected.length; i++) {
-        final m = selected[i];
-        final number = selected.length > 1 ? i + 1 : slide;
-        final name = number == null ? 'instagram_${post.code}' : 'instagram_${post.code}_$number';
-        items.add(
-          MediaItem(
-            label: selected.length > 1 ? 'Slide ${i + 1}' : (m.isVideo ? 'Video' : 'Photo'),
-            suggestedFileName: name,
-            thumbnailUrl: m.thumbnailUrl ?? (m.isVideo ? null : m.url),
-            variants: [
-              MediaVariant(
-                id: 'ig_${post.code}_${i + 1}',
-                label: m.isVideo ? 'HD · MP4' : 'Photo · JPG',
-                url: m.url,
-                extension: m.extension,
-                mimeType: m.mimeType,
-                headers: igHeaders,
+    const igHeaders = {
+      'User-Agent': instagramDesktopUserAgent,
+      'Referer': 'https://www.instagram.com/',
+    };
+
+    try {
+      final target = await _instagram.resolveTarget(url, cancelToken: cancelToken);
+
+      switch (target) {
+        case InstagramPostTarget(:final post):
+          final all = await _instagram.extractMedia(
+            post,
+            cancelToken: cancelToken,
+            browserFetch: browserFetch,
+          );
+          final slide = instagramSlideIndex(url);
+          final selected = slide != null && slide <= all.length && all.length > 1 ? [all[slide - 1]] : all;
+
+          final items = <MediaItem>[];
+          for (var i = 0; i < selected.length; i++) {
+            final m = selected[i];
+            final number = selected.length > 1 ? i + 1 : slide;
+            final name = number == null ? 'instagram_${post.code}' : 'instagram_${post.code}_$number';
+            items.add(
+              MediaItem(
+                label: selected.length > 1 ? 'Slide ${i + 1}' : (m.isVideo ? 'Video' : 'Photo'),
+                suggestedFileName: name,
+                thumbnailUrl: m.thumbnailUrl ?? (m.isVideo ? null : m.url),
+                variants: [
+                  MediaVariant(
+                    id: 'ig_${post.code}_${i + 1}',
+                    label: m.isVideo ? 'HD · MP4' : 'Photo · JPG',
+                    url: m.url,
+                    extension: m.extension,
+                    mimeType: m.mimeType,
+                    headers: igHeaders,
+                  ),
+                ],
               ),
-            ],
-          ),
-        );
-      }
+            );
+          }
 
-      final caption = selected.firstOrNull?.title;
-      return ExtractedMedia(
-        title: caption != null && caption.isNotEmpty ? caption : 'Instagram ${post.kind == 'reel' ? 'Reel' : 'Post'}',
-        author: selected.firstOrNull?.author,
-        thumbnailUrl: items.firstOrNull?.thumbnailUrl,
-        platform: 'Instagram',
-        sourceUrl: slide != null ? '${post.canonicalUrl}?img_index=$slide' : post.canonicalUrl,
-        items: items,
-      );
+          final caption = selected.firstOrNull?.title;
+          return ExtractedMedia(
+            title: caption != null && caption.isNotEmpty ? caption : 'Instagram ${post.kind == 'reel' ? 'Reel' : 'Post'}',
+            author: selected.firstOrNull?.author,
+            thumbnailUrl: items.firstOrNull?.thumbnailUrl,
+            platform: 'Instagram',
+            sourceUrl: slide != null ? '${post.canonicalUrl}?img_index=$slide' : post.canonicalUrl,
+            items: items,
+          );
+
+        case InstagramStoryTarget(:final story):
+          final all = await _instagram.extractStoryMedia(
+            story,
+            cancelToken: cancelToken,
+            browserFetch: browserFetch,
+          );
+          final slug = sanitizeFileName(
+            story.username ?? story.highlightId ?? 'story',
+            fallback: 'story',
+            maxBaseLength: 32,
+          );
+
+          final items = <MediaItem>[];
+          for (var i = 0; i < all.length; i++) {
+            final m = all[i];
+            final suffix = m.id ?? '${i + 1}';
+            final name = story.isHighlight ? 'instagram_highlight_${slug}_$suffix' : 'instagram_story_${slug}_$suffix';
+            items.add(
+              MediaItem(
+                label: all.length > 1 ? 'Story ${i + 1}' : (m.isVideo ? 'Story Video' : 'Story Photo'),
+                suggestedFileName: name,
+                thumbnailUrl: m.thumbnailUrl ?? (m.isVideo ? null : m.url),
+                variants: [
+                  MediaVariant(
+                    id: 'ig_story_${slug}_$suffix',
+                    label: m.isVideo ? 'HD · MP4' : 'Photo · JPG',
+                    url: m.url,
+                    extension: m.extension,
+                    mimeType: m.mimeType,
+                    headers: igHeaders,
+                  ),
+                ],
+              ),
+            );
+          }
+
+          final author = all.firstOrNull?.author ?? (story.username != null ? '@${story.username}' : null);
+          final title = story.isHighlight
+              ? 'Instagram Highlight'
+              : (author != null ? '$author Story' : 'Instagram Story');
+          return ExtractedMedia(
+            title: title,
+            author: author,
+            thumbnailUrl: items.firstOrNull?.thumbnailUrl,
+            platform: 'Instagram',
+            sourceUrl: story.canonicalUrl,
+            items: items,
+          );
+      }
     } on InstagramExtractException catch (e) {
-      throw MediaExtractException(e.message);
+      throw MediaExtractException(e.message, requiresInstagramAuth: e.requiresAuth);
     }
   }
 

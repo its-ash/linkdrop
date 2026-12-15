@@ -14,11 +14,13 @@ class MainActivity : FlutterActivity() {
     private val muxerChannelName = "linkdrop/muxer"
     private val snifferChannelName = "linkdrop/sniffer"
     private val fgChannelName = "linkdrop/foreground_service"
+    private val instagramAuthChannelName = "linkdrop/instagram_auth"
 
     private var shareChannel: MethodChannel? = null
     private val workerExecutor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaSniffer: MediaSniffer? = null
+    private var pendingIgAuthResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -176,6 +178,58 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(messenger, instagramAuthChannelName).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "openLogin" -> {
+                    if (pendingIgAuthResult != null) {
+                        result.error("AUTH_IN_PROGRESS", "Instagram sign-in is already open.", null)
+                        return@setMethodCallHandler
+                    }
+                    pendingIgAuthResult = result
+                    try {
+                        val intent = Intent(this, InstagramAuthActivity::class.java)
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_INSTAGRAM_AUTH)
+                    } catch (e: Exception) {
+                        pendingIgAuthResult = null
+                        result.error("AUTH_LAUNCH_FAILED", e.message, null)
+                    }
+                }
+                "getStatus" -> {
+                    result.success(InstagramSession.getStatus())
+                }
+                "getCookies" -> {
+                    result.success(InstagramSession.getCookieHeader())
+                }
+                "signOut" -> {
+                    InstagramSession.clearSession {
+                        mainHandler.post {
+                            try {
+                                result.success(true)
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_INSTAGRAM_AUTH) {
+            val pending = pendingIgAuthResult
+            pendingIgAuthResult = null
+            if (pending != null) {
+                try {
+                    pending.success(InstagramSession.getStatus())
+                } catch (_: Exception) {}
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -187,6 +241,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pendingIgAuthResult?.let {
+            pendingIgAuthResult = null
+            try {
+                it.success(mapOf("signedIn" to false, "userId" to null))
+            } catch (_: Exception) {}
+        }
         mediaSniffer?.destroyAll()
         mediaSniffer = null
         workerExecutor.shutdownNow()
@@ -210,6 +270,7 @@ class MainActivity : FlutterActivity() {
     }
 
     companion object {
+        private const val REQ_INSTAGRAM_AUTH = 4107
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

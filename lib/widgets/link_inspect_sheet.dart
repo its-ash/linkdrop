@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:theme/theme.dart';
 
+import '../services/android_bridge.dart';
 import '../services/app_settings.dart';
 import '../services/download_manager.dart';
 import '../services/extractors/extracted_media.dart';
@@ -59,6 +60,8 @@ class _LinkInspectSheetState extends State<LinkInspectSheet> {
   CancelToken? _cancelToken;
   ExtractedMedia? _media;
   String? _errorMessage;
+  bool _requiresInstagramAuth = false;
+  bool _signingIn = false;
   String _activeUrl = '';
   bool _audioTab = false;
   MediaVariant? _selectedVariant;
@@ -115,6 +118,7 @@ class _LinkInspectSheetState extends State<LinkInspectSheet> {
       _activeUrl = url;
       _phase = _InspectPhase.loading;
       _errorMessage = null;
+      _requiresInstagramAuth = false;
       _media = null;
     });
 
@@ -134,18 +138,42 @@ class _LinkInspectSheetState extends State<LinkInspectSheet> {
         _selectedSlides = {for (var i = 0; i < media.items.length; i++) i};
         _phase = _InspectPhase.ready;
       });
+    } on MediaExtractException catch (e) {
+      if (!mounted || token.isCancelled) return;
+      setState(() {
+        _phase = _InspectPhase.error;
+        _errorMessage = e.message;
+        _requiresInstagramAuth = e.requiresInstagramAuth && AndroidBridge.isSupported;
+      });
     } on DioException catch (e) {
       if (!mounted || token.isCancelled || e.type == DioExceptionType.cancel) return;
       setState(() {
         _phase = _InspectPhase.error;
         _errorMessage = e.message ?? 'Network error while analyzing this link.';
+        _requiresInstagramAuth = false;
       });
     } catch (e) {
       if (!mounted || token.isCancelled) return;
       setState(() {
         _phase = _InspectPhase.error;
         _errorMessage = e.toString();
+        _requiresInstagramAuth = false;
       });
+    }
+  }
+
+  Future<void> _signInInstagramAndRetry() async {
+    if (_signingIn) return;
+    setState(() => _signingIn = true);
+    try {
+      final status = await AndroidBridge.openInstagramLogin();
+      if (!mounted) return;
+      if (status.signedIn) {
+        context.showToast('Signed in to Instagram', status: UiStatus.success);
+        await _startInspect(_urlController.text);
+      }
+    } finally {
+      if (mounted) setState(() => _signingIn = false);
     }
   }
 
@@ -525,9 +553,14 @@ class _LinkInspectSheetState extends State<LinkInspectSheet> {
       children: [
         UiAlert(
           _errorMessage ?? 'Unable to extract media from this URL.',
-          title: 'Extraction failed',
-          status: UiStatus.danger,
+          title: _requiresInstagramAuth ? 'Instagram sign-in required' : 'Extraction failed',
+          status: _requiresInstagramAuth ? UiStatus.warning : UiStatus.danger,
         ),
+        if (_requiresInstagramAuth)
+          Text(
+            'Sign in with your own Instagram account to download stories or private posts you are authorized to view. Session cookies stay local on this device.',
+            style: context.text.bodySmall,
+          ),
         UiTextField(
           label: 'Edit URL',
           controller: _urlController,
@@ -566,20 +599,29 @@ class _LinkInspectSheetState extends State<LinkInspectSheet> {
             onPressed: (!_media!.isCarousel || _selectedSlides.isNotEmpty) ? _confirmDownload : null,
           ),
         ],
-      _InspectPhase.error => [
-          if (_activeUrl.isNotEmpty)
-            UiButton(
-              'Open in browser',
-              variant: UiButtonVariant.outline,
-              icon: Icons.open_in_new_rounded,
-              onPressed: () => UiUrl.open(_activeUrl),
-            ),
-          UiButton(
-            'Retry',
-            icon: Icons.refresh_rounded,
-            onPressed: () => _startInspect(_urlController.text),
-          ),
-        ],
+      _InspectPhase.error => _requiresInstagramAuth
+          ? [
+              UiButton('Cancel', variant: UiButtonVariant.outline, onPressed: () => Navigator.pop(context)),
+              UiButton(
+                _signingIn ? 'Opening login…' : 'Sign in to Instagram',
+                icon: Icons.login_rounded,
+                onPressed: _signingIn ? null : _signInInstagramAndRetry,
+              ),
+            ]
+          : [
+              if (_activeUrl.isNotEmpty)
+                UiButton(
+                  'Open in browser',
+                  variant: UiButtonVariant.outline,
+                  icon: Icons.open_in_new_rounded,
+                  onPressed: () => UiUrl.open(_activeUrl),
+                ),
+              UiButton(
+                'Retry',
+                icon: Icons.refresh_rounded,
+                onPressed: () => _startInspect(_urlController.text),
+              ),
+            ],
     };
 
     return Container(

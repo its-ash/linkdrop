@@ -20,11 +20,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _loadStorage();
+    AndroidBridge.getInstagramSessionStatus();
   }
 
   Future<void> _loadStorage() async {
     final free = await AndroidBridge.availableStorageBytes();
     if (mounted) setState(() => _freeBytes = free);
+  }
+
+  Future<void> _signInInstagram(BuildContext context) async {
+    final status = await AndroidBridge.openInstagramLogin();
+    if (!context.mounted) return;
+    if (status.signedIn) {
+      context.showToast('Signed in to Instagram', status: UiStatus.success);
+    }
+  }
+
+  Future<void> _manageInstagramAccount(BuildContext context, InstagramSessionStatus status) async {
+    if (!status.signedIn) {
+      await _signInInstagram(context);
+      return;
+    }
+    final action = await UiActionSheet.show<String>(
+      context,
+      title: 'Instagram account',
+      message: 'Session cookies stay local on this device and only access accounts you are approved to view.',
+      actions: const [
+        UiSheetAction('Switch or refresh account', value: 'reauth', icon: Icons.login_rounded),
+        UiSheetAction('Sign out', value: 'signout', icon: Icons.logout_rounded, destructive: true),
+      ],
+    );
+    if (!context.mounted || action == null) return;
+    if (action == 'reauth') {
+      await AndroidBridge.signOutInstagram();
+      if (context.mounted) await _signInInstagram(context);
+    } else if (action == 'signout') {
+      final ok = await AndroidBridge.signOutInstagram();
+      if (context.mounted) {
+        context.showToast(
+          ok ? 'Signed out of Instagram' : 'Could not clear Instagram session',
+          status: ok ? UiStatus.info : UiStatus.warning,
+        );
+      }
+    }
   }
 
   Future<void> _pickQuality(BuildContext context, QualityPreference current) async {
@@ -58,7 +96,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             header: 'Dedicated extractors',
             children: [
               UiListTile('YouTube & Shorts', subtitle: 'Up to 4K HD (auto-merged) + Audio M4A', icon: Icons.play_arrow_rounded),
-              UiListTile('Instagram', subtitle: 'Reels, posts, IGTV, carousels, /share/ links', icon: Icons.camera_alt_rounded),
+              UiListTile('Instagram', subtitle: 'Reels, posts, stories, highlights, carousels, /share/ links', icon: Icons.camera_alt_rounded),
               UiListTile('Facebook & Watch', subtitle: 'Public videos, Reels, HD/SD & DASH', icon: Icons.ondemand_video_rounded),
               UiListTile('TikTok', subtitle: 'Videos, HD streams, audio & photo slides', icon: Icons.music_video_rounded),
               UiListTile('X (Twitter)', subtitle: 'Videos, GIFs, multi-photo posts & quality options', icon: Icons.alternate_email_rounded),
@@ -162,6 +200,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ],
               ),
+              if (AndroidBridge.isSupported) ...[
+                const UiGap(UiSpace.lg),
+                ValueListenableBuilder<InstagramSessionStatus>(
+                  valueListenable: AndroidBridge.instagramSession,
+                  builder: (context, igStatus, _) {
+                    return UiListGroup(
+                      header: 'Accounts',
+                      children: [
+                        UiListTile(
+                          'Instagram',
+                          subtitle: igStatus.signedIn
+                              ? 'Local session active · Downloads stories & posts you can view'
+                              : 'Sign in to download stories & private posts you follow',
+                          icon: igStatus.signedIn ? Icons.verified_user_rounded : Icons.camera_alt_rounded,
+                          iconStatus: igStatus.signedIn ? UiStatus.success : UiStatus.accent,
+                          value: igStatus.signedIn ? 'Signed in' : 'Sign in',
+                          chevron: true,
+                          onTap: () => _manageInstagramAccount(context, igStatus),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ],
               const UiGap(UiSpace.lg),
               UiListGroup(
                 header: 'Storage & library',

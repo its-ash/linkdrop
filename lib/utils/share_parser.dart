@@ -2,6 +2,8 @@
 /// Instagram links. Kept free of Flutter/plugin imports so they are unit-testable.
 library;
 
+import 'dart:convert';
+
 final RegExp _urlPattern = RegExp(r'https?://[^\s<>"]+', caseSensitive: false);
 
 /// Characters that commonly trail a URL in prose ("see https://x.com/a).")
@@ -118,7 +120,99 @@ int? instagramSlideIndex(String url) {
   return index != null && index > 0 ? index : null;
 }
 
-bool isInstagramStory(String url) => (Uri.tryParse(url)?.pathSegments ?? const <String>[]).contains('stories');
+class InstagramStory {
+  const InstagramStory({
+    this.username,
+    this.storyId,
+    this.highlightId,
+  });
+
+  final String? username;
+  final String? storyId;
+  final String? highlightId;
+
+  bool get isHighlight => highlightId != null && highlightId!.isNotEmpty;
+
+  String get canonicalUrl {
+    if (isHighlight) {
+      return 'https://www.instagram.com/stories/highlights/$highlightId/';
+    }
+    if (storyId != null && storyId!.isNotEmpty) {
+      return 'https://www.instagram.com/stories/$username/$storyId/';
+    }
+    return 'https://www.instagram.com/stories/$username/';
+  }
+}
+
+final RegExp _igUsernamePattern = RegExp(r'^[A-Za-z0-9._]+$');
+final RegExp _digitsPattern = RegExp(r'^\d+$');
+
+/// Parses an Instagram story or story highlight link, including login-wall
+/// redirects (`accounts/login/?next=/stories/...`) and `/s/<base64>` highlight
+/// share links.
+InstagramStory? parseInstagramStory(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null) return null;
+  final direct = _storyFromUri(uri);
+  if (direct != null) return direct;
+  final next = uri.queryParameters['next'];
+  if (next != null) {
+    final nextUri = Uri.tryParse(next);
+    if (nextUri != null) return _storyFromUri(nextUri);
+  }
+  return null;
+}
+
+InstagramStory? _storyFromUri(Uri uri) {
+  final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+  if (segments.isEmpty) return null;
+
+  final mediaParam = uri.queryParameters['story_media_id'];
+  final queryStoryId = mediaParam != null && _digitsPattern.hasMatch(mediaParam.split('_').first)
+      ? mediaParam.split('_').first
+      : null;
+
+  // `/s/<base64("highlight:<id>")>` share link format for story highlights.
+  if (segments.first == 's' && segments.length >= 2) {
+    final hl = _decodeHighlightToken(segments[1]);
+    if (hl != null) {
+      return InstagramStory(highlightId: hl, storyId: queryStoryId);
+    }
+  }
+
+  for (var i = 0; i + 1 < segments.length; i++) {
+    if (segments[i] != 'stories') continue;
+    final target = segments[i + 1];
+    if (target == 'highlights' && i + 2 < segments.length) {
+      final hlId = segments[i + 2];
+      if (_digitsPattern.hasMatch(hlId)) {
+        return InstagramStory(highlightId: hlId, storyId: queryStoryId);
+      }
+      return null;
+    }
+    if (target != 'highlights' && _igUsernamePattern.hasMatch(target)) {
+      final rawId = i + 2 < segments.length ? segments[i + 2] : null;
+      final storyId = rawId != null && _digitsPattern.hasMatch(rawId) ? rawId : queryStoryId;
+      return InstagramStory(username: target, storyId: storyId);
+    }
+  }
+  return null;
+}
+
+String? _decodeHighlightToken(String token) {
+  try {
+    final normalized = base64Url.normalize(token);
+    final decoded = utf8.decode(base64Url.decode(normalized));
+    if (decoded.startsWith('highlight:')) {
+      final id = decoded.substring('highlight:'.length);
+      if (_digitsPattern.hasMatch(id)) return id;
+    }
+  } catch (_) {}
+  return null;
+}
+
+bool isInstagramStory(String url) =>
+    parseInstagramStory(url) != null || (Uri.tryParse(url)?.pathSegments ?? const <String>[]).contains('stories');
 
 /// Canonical form used for duplicate detection: lower-case host, no
 /// tracking params (igsh, utm_*, fbclid...), no fragment, no trailing slash.
@@ -126,6 +220,8 @@ bool isInstagramStory(String url) => (Uri.tryParse(url)?.pathSegments ?? const <
 String normalizeUrl(String url) {
   final post = parseInstagramPost(url);
   if (post != null && isInstagramUrl(url)) return post.canonicalUrl;
+  final story = parseInstagramStory(url);
+  if (story != null && isInstagramUrl(url)) return story.canonicalUrl;
   final uri = Uri.tryParse(url);
   if (uri == null) return url;
   final kept = Map<String, List<String>>.fromEntries(

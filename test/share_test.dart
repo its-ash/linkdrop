@@ -54,6 +54,48 @@ void main() {
     });
   });
 
+  group('parseInstagramStory', () {
+    test('user story with id, tray without id, and login redirect', () {
+      final s1 = parseInstagramStory('https://www.instagram.com/stories/john.doe_1/3412345678901234567/?igsh=abc');
+      expect(s1?.username, 'john.doe_1');
+      expect(s1?.storyId, '3412345678901234567');
+      expect(s1?.isHighlight, isFalse);
+      expect(s1?.canonicalUrl, 'https://www.instagram.com/stories/john.doe_1/3412345678901234567/');
+
+      final s2 = parseInstagramStory('https://instagram.com/stories/jane_doe/');
+      expect(s2?.username, 'jane_doe');
+      expect(s2?.storyId, isNull);
+      expect(s2?.canonicalUrl, 'https://www.instagram.com/stories/jane_doe/');
+
+      final s3 = parseInstagramStory(
+        'https://www.instagram.com/accounts/login/?next=%2Fstories%2Fprivate_user%2F987654321%2F',
+      );
+      expect(s3?.username, 'private_user');
+      expect(s3?.storyId, '987654321');
+    });
+
+    test('highlights and /s/ base64 share links', () {
+      final hl = parseInstagramStory('https://www.instagram.com/stories/highlights/17987654321012345/');
+      expect(hl?.isHighlight, isTrue);
+      expect(hl?.highlightId, '17987654321012345');
+      expect(hl?.canonicalUrl, 'https://www.instagram.com/stories/highlights/17987654321012345/');
+
+      // base64("highlight:17987654321012345") == "aGlnaGxpZ2h0OjE3OTg3NjU0MzIxMDEyMzQ1"
+      final shared = parseInstagramStory(
+        'https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTg3NjU0MzIxMDEyMzQ1?story_media_id=34123_999',
+      );
+      expect(shared?.isHighlight, isTrue);
+      expect(shared?.highlightId, '17987654321012345');
+      expect(shared?.storyId, '34123');
+      expect(isInstagramStory('https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTg3NjU0MzIxMDEyMzQ1'), isTrue);
+    });
+
+    test('non-story links return null', () {
+      expect(parseInstagramStory('https://www.instagram.com/reel/ABC123/'), isNull);
+      expect(parseInstagramStory('https://www.instagram.com/stories/highlights/notdigits/'), isNull);
+    });
+  });
+
   group('normalizeUrl (duplicate detection)', () {
     test('tracking params and slashes collapse', () {
       final a = normalizeUrl('https://www.instagram.com/reel/ABC/?igsh=1');
@@ -66,6 +108,12 @@ void main() {
       expect(
         normalizeUrl('https://Example.com/f/?id=5&utm_source=x'),
         'https://example.com/f?id=5',
+      );
+    });
+    test('instagram story links collapse tracking params', () {
+      expect(
+        normalizeUrl('https://m.instagram.com/stories/alice/123456?igsh=xyz'),
+        'https://www.instagram.com/stories/alice/123456/',
       );
     });
   });

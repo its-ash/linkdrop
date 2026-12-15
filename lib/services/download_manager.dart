@@ -54,7 +54,10 @@ class DownloadSelection {
 class DownloadManager {
   DownloadManager._() : _dio = createDownloadDio(maxConnectionsPerHost: 16) {
     _resolver = LinkResolver(_dio);
-    _instagram = InstagramExtractor(dio: _dio);
+    _instagram = InstagramExtractor(
+      dio: _dio,
+      cookieProvider: AndroidBridge.getInstagramCookies,
+    );
     _registry = MediaExtractorRegistry(
       _dio,
       linkResolver: _resolver,
@@ -97,6 +100,7 @@ class DownloadManager {
 
   Future<void> init() async {
     await AppSettings.instance.init();
+    unawaited(AndroidBridge.getInstagramSessionStatus());
     _items = await DatabaseService.instance.all();
 
     for (var i = 0; i < _items.length; i++) {

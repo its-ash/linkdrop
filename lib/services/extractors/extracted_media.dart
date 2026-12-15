@@ -47,8 +47,9 @@ typedef MediaSniffCallback = Future<SniffResult?> Function(
 });
 
 class MediaExtractException implements Exception {
-  MediaExtractException(this.message);
+  MediaExtractException(this.message, {this.requiresInstagramAuth = false});
   final String message;
+  final bool requiresInstagramAuth;
 
   @override
   String toString() => message;

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'extractors/extracted_media.dart';
@@ -18,6 +19,16 @@ class PublishedFile {
   final String fileName;
 }
 
+class InstagramSessionStatus {
+  const InstagramSessionStatus({
+    this.signedIn = false,
+    this.userId,
+  });
+
+  final bool signedIn;
+  final String? userId;
+}
+
 /// Typed bridge to LinkDrop's Android native Kotlin helpers.
 /// Safely no-ops on non-Android platforms (desktop CLI tools, unit tests).
 class AndroidBridge {
@@ -27,6 +38,11 @@ class AndroidBridge {
   static const _muxer = MethodChannel('linkdrop/muxer');
   static const _sniffer = MethodChannel('linkdrop/sniffer');
   static const _foreground = MethodChannel('linkdrop/foreground_service');
+  static const _instagramAuth = MethodChannel('linkdrop/instagram_auth');
+
+  static final ValueNotifier<InstagramSessionStatus> instagramSession = ValueNotifier(
+    const InstagramSessionStatus(),
+  );
 
   static bool get isSupported => Platform.isAndroid;
 
@@ -208,5 +224,60 @@ class AndroidBridge {
     try {
       await _foreground.invokeMethod<bool>('stop');
     } catch (_) {}
+  }
+
+  static Future<InstagramSessionStatus> openInstagramLogin() async {
+    if (!isSupported) return const InstagramSessionStatus();
+    try {
+      final raw = await _instagramAuth.invokeMapMethod<String, dynamic>('openLogin');
+      final status = _parseInstagramStatus(raw);
+      instagramSession.value = status;
+      return status;
+    } catch (_) {
+      return instagramSession.value;
+    }
+  }
+
+  static Future<InstagramSessionStatus> getInstagramSessionStatus() async {
+    if (!isSupported) return const InstagramSessionStatus();
+    try {
+      final raw = await _instagramAuth.invokeMapMethod<String, dynamic>('getStatus');
+      final status = _parseInstagramStatus(raw);
+      instagramSession.value = status;
+      return status;
+    } catch (_) {
+      return instagramSession.value;
+    }
+  }
+
+  static Future<String?> getInstagramCookies() async {
+    if (!isSupported) return null;
+    try {
+      final cookies = await _instagramAuth.invokeMethod<String>('getCookies');
+      return (cookies != null && cookies.isNotEmpty) ? cookies : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<bool> signOutInstagram() async {
+    if (!isSupported) return false;
+    try {
+      final ok = await _instagramAuth.invokeMethod<bool>('signOut') ?? false;
+      if (ok) instagramSession.value = const InstagramSessionStatus();
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static InstagramSessionStatus _parseInstagramStatus(Map<String, dynamic>? raw) {
+    if (raw == null) return const InstagramSessionStatus();
+    final signedIn = raw['signedIn'] as bool? ?? false;
+    final userId = raw['userId'] as String?;
+    return InstagramSessionStatus(
+      signedIn: signedIn,
+      userId: signedIn && userId != null && userId.isNotEmpty ? userId : null,
+    );
   }
 }
